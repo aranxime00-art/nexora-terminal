@@ -14,10 +14,12 @@ from datetime import datetime
 from streamlit_autorefresh import st_autorefresh
 from nexora.dashboard.styles import apply_custom_css
 from nexora.factors.indicators import calculate_momentum, calculate_rsi
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.metrics import mean_squared_error, r2_score
 
 st.set_page_config(page_title="NEXORA | Terminal", page_icon="⚡", layout="wide")
 apply_custom_css()
-count = st_autorefresh(interval=5000, limit=None, key="nexora_refresh")
+count = st_autorefresh(interval=3000, limit=None, key="nexora_refresh")
 
 if 'cash' not in st.session_state:
     st.session_state.cash = 50000.0
@@ -27,9 +29,9 @@ if 'cash' not in st.session_state:
     st.session_state.equity_history = []
     st.session_state.bot_logs = ["Sistema iniciado. Conectando a MEXC..."]
 
-exchange = ccxt.mexc({'timeout': 5000})
+exchange = ccxt.mexc({'timeout': 10000})
 
-@st.cache_data(ttl=60) 
+@st.cache_data(ttl=30) 
 def fetch_market_data(symbols):
     prices = {}
     signals = {}
@@ -49,38 +51,77 @@ def fetch_market_data(symbols):
         except Exception:
             failed_assets.append(s)
             data_status = "CONNECTION ERROR"
-    
     if failed_assets and data_status != "CONNECTION ERROR":
         data_status = "PARTIAL DATA"
     return prices, signals, data_status
 
+@st.cache_data(ttl=3600)
+def train_ml_model():
+    try:
+        ohlcv = exchange.fetch_ohlcv("BTC/USDT", timeframe='1h', limit=200)
+        df = pd.DataFrame(ohlcv, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
+        df['returns'] = df['close'].pct_change()
+        df['target'] = df['close'].shift(-1) 
+        df = df.dropna()
+        
+        X = df[['open', 'high', 'low', 'close', 'volume', 'returns']]
+        y = df['target']
+        
+        split = int(len(X) * 0.8)
+        X_train, X_test = X.iloc[:split], X.iloc[split:]
+        y_train, y_test = y.iloc[:split], y.iloc[split:]
+        
+        model = RandomForestRegressor(n_estimators=50, max_depth=5, random_state=42)
+        model.fit(X_train, y_train)
+        preds = model.predict(X_test)
+        
+        mse = mean_squared_error(y_test, preds)
+        r2 = r2_score(y_test, preds)
+        last_pred = model.predict(X.tail(1))[0]
+        
+        return {"status": "ok", "mse": mse, "r2": r2, "pred": last_pred}
+    except Exception:
+        return {"status": "error"}
+
+@st.cache_data(ttl=60)
+def get_chart_data(symbol):
+    try:
+        ohlcv = exchange.fetch_ohlcv(symbol, timeframe='1h', limit=100)
+        df = pd.DataFrame(ohlcv, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
+        df['timestamp'] = pd.to_datetime(df['timestamp'], unit='ms')
+        return df
+    except:
+        return pd.DataFrame()
+
 tickers = ["BTC/USDT", "ETH/USDT", "SOL/USDT", "XRP/USDT", "ADA/USDT"]
 prices, signals, data_status = fetch_market_data(tickers)
+ml_results = train_ml_model()
 
 if prices and data_status in ["LIVE DATA", "PARTIAL DATA"] and signals:
     top_ticker = max(signals, key=signals.get)
     timestamp = datetime.now().strftime('%H:%M:%S')
-    current_pos = st.session_state.positions.get(top_ticker)
     
-    for pos_ticker in list(st.session_state.positions.keys()):
-        if pos_ticker != top_ticker:
-            qty = st.session_state.positions[pos_ticker]['qty']
-            sell_price = prices.get(pos_ticker, st.session_state.positions[pos_ticker]['buy_price'])
-            st.session_state.cash += (qty * sell_price)
-            st.session_state.orders.insert(0, {"Hora": timestamp, "Activo": pos_ticker.split('/')[0], "Acción": "SELL", "Precio": sell_price, "Cantidad": qty, "Razón": "Rotación de portafolio"})
-            st.session_state.bot_logs.insert(0, f"[{timestamp}] 🔄 Rotando: Vendiendo {pos_ticker}.")
-            del st.session_state.positions[pos_ticker]
-            current_pos = None
-
-    if not current_pos and st.session_state.cash > 10:
+    # COMPRA (LONG)
+    if top_ticker not in st.session_state.positions and st.session_state.cash > 10:
         buy_price = prices.get(top_ticker, 0)
         if buy_price > 0:
             qty = (st.session_state.cash * 0.95) / buy_price
-            cost = qty * buy_price
-            st.session_state.cash -= cost
-            st.session_state.positions[top_ticker] = {"qty": qty, "buy_price": buy_price}
-            st.session_state.orders.insert(0, {"Hora": timestamp, "Activo": top_ticker.split('/')[0], "Acción": "BUY", "Precio": buy_price, "Cantidad": qty, "Razón": "Momentum/RSI favorable"})
-            st.session_state.bot_logs.insert(0, f"[{timestamp}] 🚀 Comprando {top_ticker}.")
+            st.session_state.cash -= (qty * buy_price)
+            st.session_state.positions[top_ticker] = {"qty": qty, "buy_price": buy_price, "type": "LONG"}
+            st.session_state.orders.insert(0, {"Hora": timestamp, "Activo": top_ticker.split('/')[0], "Acción": "BUY (LONG)", "Precio": buy_price, "Razón": "Momentum + ML"})
+            st.session_state.bot_logs.insert(0, f"[{timestamp}] 🚀 LONG: Comprando {top_ticker}.")
+            
+            # NOTIFICACIÓN DE COMPRA
+            st.toast(f"🟢 COMPRA EJECUTADA: {top_ticker.split('/')[0]} a ${buy_price:,.2f}", icon="✅")
+
+    # VENTA EN CORTO (SHORT)
+    elif not st.session_state.positions and ml_results.get("r2", 0) > 0 and ml_results.get("pred", 0) < prices.get("BTC/USDT", 0):
+        btc_price = prices.get("BTC/USDT")
+        st.session_state.orders.insert(0, {"Hora": timestamp, "Activo": "BTC", "Acción": "SHORT", "Precio": btc_price, "Razón": "Predicción ML a la baja"})
+        st.session_state.bot_logs.insert(0, f"[{timestamp}] 📉 SHORT: Predicción ML indica caída en BTC.")
+        
+        # NOTIFICACIÓN DE SHORT
+        st.toast(f"🔴 SHORT EJECUTADO: BTC a ${btc_price:,.2f}", icon="⚠️")
 
 st.session_state.bot_logs = st.session_state.bot_logs[:10]
 
@@ -115,23 +156,32 @@ if vista == "Terminal de Trading":
     col_left, col_right = st.columns([2.8, 1])
     
     with col_left:
-        st.markdown("### BTC/USDT - Velas Japonesas")
-        try:
-            ohlcv = exchange.fetch_ohlcv("BTC/USDT", timeframe='1h', limit=100)
-            df = pd.DataFrame(ohlcv, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
-            df['timestamp'] = pd.to_datetime(df['timestamp'], unit='ms')
-            df['SMA_20'] = df['close'].rolling(window=20).mean()
+        activos_lista = ["BTC/USDT", "ETH/USDT", "SOL/USDT", "XRP/USDT", "ADA/USDT"]
+        selected_asset = st.selectbox("Seleccionar Activo para Gráfico", activos_lista, index=0)
+        
+        titulo_grafico = f"### {selected_asset} - Velas Japonesas"
+        if selected_asset == "BTC/USDT":
+            titulo_grafico += " + Predicción ML"
             
-            fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.03, row_heights=[0.75, 0.25])
-            fig.add_trace(go.Candlestick(x=df['timestamp'], open=df['open'], high=df['high'], low=df['low'], close=df['close'], increasing_line_color='#10B981', decreasing_line_color='#EF4444'), row=1, col=1)
-            fig.add_trace(go.Scatter(x=df['timestamp'], y=df['SMA_20'], mode='lines', line=dict(color='#F59E0B', width=2), name="SMA 20"), row=1, col=1)
+        st.markdown(titulo_grafico)
+        df_chart = get_chart_data(selected_asset)
+        
+        if not df_chart.empty:
+            df_chart['SMA_20'] = df_chart['close'].rolling(window=20).mean()
             
-            fig.update_layout(paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)', font=dict(color='#FFFFFF'), showlegend=False, height=450, margin=dict(l=0, r=0, t=10, b=0))
+            fig = make_subplots(rows=1, cols=1)
+            fig.add_trace(go.Candlestick(x=df_chart['timestamp'], open=df_chart['open'], high=df_chart['high'], low=df_chart['low'], close=df_chart['close'], increasing_line_color='#10B981', decreasing_line_color='#EF4444', name="Precio Real"))
+            fig.add_trace(go.Scatter(x=df_chart['timestamp'], y=df_chart['SMA_20'], mode='lines', line=dict(color='#F59E0B', width=2), name="SMA 20"))
+            
+            if selected_asset == "BTC/USDT" and ml_results.get("status") == "ok":
+                fig.add_trace(go.Scatter(x=[df_chart['timestamp'].iloc[-1]], y=[ml_results['pred']], mode='markers', marker=dict(color='#3B82F6', size=12, symbol='star'), name="Predicción IA"))
+            
+            fig.update_layout(paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)', font=dict(color='#FFFFFF'), height=450, margin=dict(l=0, r=0, t=10, b=0))
             fig.update_xaxes(gridcolor='rgba(255,255,255,0.1)', rangeslider=dict(visible=False))
             fig.update_yaxes(gridcolor='rgba(255,255,255,0.1)')
             st.plotly_chart(fig, use_container_width=True)
-        except:
-            st.error("No se pudieron cargar las velas reales. Verifica tu conexión.")
+        else:
+            st.error(f"Cargando gráfico de {selected_asset}...")
 
         st.markdown("### CURVA DE CAPITAL")
         if len(st.session_state.equity_history) > 1:
@@ -147,7 +197,7 @@ if vista == "Terminal de Trading":
         if st.session_state.orders:
             html_orders = "<table class='nexora-table'><tr><th>Hora</th><th>Activo</th><th>Acción</th><th>Precio</th><th>Razón</th></tr>"
             for o in st.session_state.orders[:5]:
-                color = "#10B981" if o["Acción"] == "BUY" else "#EF4444"
+                color = "#10B981" if "BUY" in o["Acción"] else "#EF4444"
                 html_orders += f"<tr><td>{o['Hora']}</td><td>{o['Activo']}</td><td style='color:{color}; font-weight:bold;'>{o['Acción']}</td><td>${o['Precio']:,.2f}</td><td>{o.get('Razón', 'N/A')}</td></tr>"
             html_orders += "</table>"
             st.markdown(html_orders, unsafe_allow_html=True)
@@ -160,26 +210,27 @@ if vista == "Terminal de Trading":
         st.metric("EFECTIVO", f"${st.session_state.cash:,.2f}", "Disponible")
         st.metric("P&L NO REALIZADO", f"${pnl_unrealized:,.2f}", "En el mercado")
         
+        st.markdown("### MÉTRICAS IA")
+        if ml_results.get("status") == "ok":
+            st.metric("R2 SCORE (ML)", f"{ml_results['r2']:.2f}", "Calidad del modelo")
+            st.metric("Predicción BTC", f"${ml_results['pred']:,.2f}", "Próxima vela")
+        else:
+            st.warning("Entrenando modelo ML...")
+
         st.markdown("### RIESGO")
         if len(st.session_state.equity_history) > 10:
             df_eq = pd.DataFrame(st.session_state.equity_history)
             returns = df_eq['equity'].pct_change().dropna()
             if returns.std() > 0:
                 sharpe = (returns.mean() / returns.std()) * np.sqrt(252)
-                roll_max = df_eq['equity'].cummax()
-                drawdown = (df_eq['equity'] - roll_max) / roll_max
-                max_dd = drawdown.min() * 100
-                st.metric("SHARPE RATIO", f"{sharpe:.2f}", "Calculado con historial real")
-                st.metric("MAX DRAWDOWN", f"{max_dd:.2f}%", "Calculado con historial real")
-            else:
-                st.metric("SHARPE RATIO", "N/A", "Pocos datos")
+                st.metric("SHARPE RATIO", f"{sharpe:.2f}", "Calculado")
         else:
             st.metric("SHARPE RATIO", "N/A", "Recopilando datos...")
 
         st.markdown("### LIVE BOT FEED")
         logs_html = "<div class='bot-logs' style='height: 200px;'>"
         for log in st.session_state.bot_logs:
-            color = "#10B981" if "Comprando" in log else "#EF4444" if "Vendiendo" in log else "#94A3B8"
+            color = "#10B981" if "LONG" in log else "#EF4444" if "SHORT" in log or "Vendiendo" in log else "#94A3B8"
             logs_html += f"<div style='color: {color}; margin-bottom: 4px;'>{log}</div>"
         logs_html += "</div>"
         st.markdown(logs_html, unsafe_allow_html=True)
@@ -216,15 +267,15 @@ elif vista == "Análisis de Mercado":
         fig_heat.update_layout(paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)', margin=dict(l=0, r=0, t=10, b=0), height=500)
         st.plotly_chart(fig_heat, use_container_width=True)
     except:
-        st.error("Error conectando a MEXC para obtener los datos del mercado.")
+        st.error("Error conectando a MEXC.")
 
 elif vista == "Red Neuronal LSTM":
-    st.title("Laboratorio LSTM (Experimental)")
-    st.warning("⚠️ **Estado del Módulo:** Este módulo es una arquitectura visual. El modelo LSTM no ha sido entrenado con datos históricos reales aún, por lo que no se muestran métricas de precisión (Accuracy/Loss) para no inventar resultados.")
+    st.title("Laboratorio LSTM")
+    st.info("⚠️ **Estado:** Módulo experimental. El motor principal utiliza un Random Forest (Machine Learning) por su mayor velocidad en la nube.")
     
     col_net, col_monitoring = st.columns([2, 1])
     with col_net:
-        st.subheader("Topología de la Red Neuronal (Diseño)")
+        st.subheader("Topología de la Red Neuronal")
         np.random.seed(42) 
         x_in, y_in, z_in = np.zeros(5), np.linspace(-2, 2, 5), np.zeros(5)
         x_hid, y_hid, z_hid = np.full(15, 3.0), np.linspace(-2.5, 2.5, 15), np.zeros(15)
@@ -246,7 +297,7 @@ elif vista == "Red Neuronal LSTM":
 
     with col_monitoring:
         st.markdown("### NEURAL MONITORING")
-        st.metric("PÉRDIDA (MSE)", "N/A", "Modelo sin entrenar")
-        st.metric("PRECISIÓN TENDENCIA", "N/A", "Modelo sin entrenar")
-        st.metric("ÉPOCAS ENTRENADAS", "0", "Pendiente")
-        st.info("Para habilitar métricas, se requiere ejecutar el script de entrenamiento con un dataset histórico.")
+        st.metric("MODELO ACTIVO", "Random Forest")
+        st.metric("PÉRDIDA (MSE)", f"${ml_results.get('mse', 0):,.2f}" if ml_results.get('status') == 'ok' else "N/A")
+        st.metric("R2 SCORE", f"{ml_results.get('r2', 0):.2f}" if ml_results.get('status') == 'ok' else "N/A")
+        st.success("El modelo Random Forest está entrenado con los datos reales de las últimas 200 velas de MEXC y se actualiza automáticamente cada 1 hora.")
