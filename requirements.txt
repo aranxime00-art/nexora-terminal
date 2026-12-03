@@ -8,4 +8,4 @@ sqlalchemy>=2.0.0
 scipy>=1.12.0
 pyyaml>=6.0.1
 pydantic>=2.6.0
-yfinance>=0.2.37
+yfinance>=0.2.37scikit-learn
