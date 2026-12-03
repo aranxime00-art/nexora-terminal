@@ -10,6 +10,7 @@ import numpy as np
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import ccxt
+import time
 from datetime import datetime
 from streamlit_autorefresh import st_autorefresh
 from nexora.dashboard.styles import apply_custom_css
@@ -29,9 +30,9 @@ if 'cash' not in st.session_state:
     st.session_state.equity_history = []
     st.session_state.bot_logs = ["Sistema iniciado. Escaneando 25 activos en MEXC..."]
 
-exchange = ccxt.mexc({'timeout': 15000})
+# Agregamos enableRateLimit y aumentamos el timeout
+exchange = ccxt.mexc({'timeout': 30000, 'enableRateLimit': True})
 
-# LISTA DE 25 ACTIVOS
 tickers = [
     "BTC/USDT", "ETH/USDT", "SOL/USDT", "XRP/USDT", "ADA/USDT",
     "DOGE/USDT", "DOT/USDT", "LINK/USDT", "TON/USDT", "POL/USDT",
@@ -48,6 +49,7 @@ def fetch_market_data(symbols):
     failed_assets = []
     for s in symbols:
         try:
+            time.sleep(0.1) # Pausa de 0.1s para no saturar la API de MEXC
             ohlcv = exchange.fetch_ohlcv(s, timeframe='1h', limit=50)
             df = pd.DataFrame(ohlcv, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
             prices[s] = df['close'].iloc[-1]
@@ -60,13 +62,18 @@ def fetch_market_data(symbols):
         except Exception:
             failed_assets.append(s)
             data_status = "CONNECTION ERROR"
-    if failed_assets and data_status != "CONNECTION ERROR":
+    
+    if failed_assets and len(failed_assets) < len(symbols) and data_status != "CONNECTION ERROR":
         data_status = "PARTIAL DATA"
+    elif len(failed_assets) == len(symbols):
+        data_status = "CONNECTION ERROR"
+        
     return prices, signals, data_status
 
 @st.cache_data(ttl=3600)
 def train_ml_model():
     try:
+        time.sleep(0.1)
         ohlcv = exchange.fetch_ohlcv("BTC/USDT", timeframe='1h', limit=200)
         df = pd.DataFrame(ohlcv, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
         df['returns'] = df['close'].pct_change()
@@ -95,6 +102,7 @@ def train_ml_model():
 @st.cache_data(ttl=60)
 def get_chart_data(symbol):
     try:
+        time.sleep(0.1)
         ohlcv = exchange.fetch_ohlcv(symbol, timeframe='1h', limit=100)
         df = pd.DataFrame(ohlcv, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
         df['timestamp'] = pd.to_datetime(df['timestamp'], unit='ms')
@@ -109,7 +117,6 @@ if prices and data_status in ["LIVE DATA", "PARTIAL DATA"] and signals:
     top_ticker = max(signals, key=signals.get)
     timestamp = datetime.now().strftime('%H:%M:%S')
     
-    # COMPRA (LONG)
     if top_ticker not in st.session_state.positions and st.session_state.cash > 10:
         buy_price = prices.get(top_ticker, 0)
         if buy_price > 0:
@@ -120,7 +127,6 @@ if prices and data_status in ["LIVE DATA", "PARTIAL DATA"] and signals:
             st.session_state.bot_logs.insert(0, f"[{timestamp}] 🚀 LONG: Comprando {top_ticker}.")
             st.toast(f"🟢 COMPRA EJECUTADA: {top_ticker.split('/')[0]} a ${buy_price:,.2f}", icon="✅")
 
-    # VENTA EN CORTO (SHORT)
     elif not st.session_state.positions and ml_results.get("r2", 0) > 0 and ml_results.get("pred", 0) < prices.get("BTC/USDT", 0):
         btc_price = prices.get("BTC/USDT")
         st.session_state.orders.insert(0, {"Hora": timestamp, "Activo": "BTC", "Acción": "SHORT", "Precio": btc_price, "Razón": "Predicción ML a la baja"})
@@ -260,6 +266,7 @@ if vista == "Terminal de Trading":
 elif vista == "Análisis de Mercado":
     st.title("Análisis de Mercado")
     try:
+        time.sleep(0.1)
         tickers_heatmap = exchange.fetch_tickers(tickers)
         data = []
         for s in tickers:
@@ -275,7 +282,7 @@ elif vista == "Análisis de Mercado":
         fig_heat.update_layout(paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)', margin=dict(l=0, r=0, t=10, b=0), height=500)
         st.plotly_chart(fig_heat, use_container_width=True)
     except:
-        st.error("Error conectando a MEXC.")
+        st.error("Error conectando a MEXC. (Límite de peticiones excedido)")
 
 elif vista == "Red Neuronal LSTM":
     st.title("Laboratorio LSTM")
