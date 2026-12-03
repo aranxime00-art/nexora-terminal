@@ -27,11 +27,20 @@ if 'cash' not in st.session_state:
     st.session_state.positions = {}
     st.session_state.orders = []
     st.session_state.equity_history = []
-    st.session_state.bot_logs = ["Sistema iniciado. Conectando a MEXC..."]
+    st.session_state.bot_logs = ["Sistema iniciado. Escaneando 25 activos en MEXC..."]
 
-exchange = ccxt.mexc({'timeout': 10000})
+exchange = ccxt.mexc({'timeout': 15000})
 
-@st.cache_data(ttl=30) 
+# LISTA DE 25 ACTIVOS
+tickers = [
+    "BTC/USDT", "ETH/USDT", "SOL/USDT", "XRP/USDT", "ADA/USDT",
+    "DOGE/USDT", "DOT/USDT", "LINK/USDT", "TON/USDT", "POL/USDT",
+    "AVAX/USDT", "SUI/USDT", "LTC/USDT", "BCH/USDT", "ATOM/USDT",
+    "NEAR/USDT", "APT/USDT", "ARB/USDT", "OP/USDT", "INJ/USDT",
+    "SEI/USDT", "TIA/USDT", "PEPE/USDT", "SHIB/USDT", "TRX/USDT"
+]
+
+@st.cache_data(ttl=60) 
 def fetch_market_data(symbols):
     prices = {}
     signals = {}
@@ -93,7 +102,6 @@ def get_chart_data(symbol):
     except:
         return pd.DataFrame()
 
-tickers = ["BTC/USDT", "ETH/USDT", "SOL/USDT", "XRP/USDT", "ADA/USDT"]
 prices, signals, data_status = fetch_market_data(tickers)
 ml_results = train_ml_model()
 
@@ -108,10 +116,8 @@ if prices and data_status in ["LIVE DATA", "PARTIAL DATA"] and signals:
             qty = (st.session_state.cash * 0.95) / buy_price
             st.session_state.cash -= (qty * buy_price)
             st.session_state.positions[top_ticker] = {"qty": qty, "buy_price": buy_price, "type": "LONG"}
-            st.session_state.orders.insert(0, {"Hora": timestamp, "Activo": top_ticker.split('/')[0], "Acción": "BUY (LONG)", "Precio": buy_price, "Razón": "Momentum + ML"})
+            st.session_state.orders.insert(0, {"Hora": timestamp, "Activo": top_ticker.split('/')[0], "Acción": "BUY (LONG)", "Precio": buy_price, "Razón": "Top Score (Momentum + ML)"})
             st.session_state.bot_logs.insert(0, f"[{timestamp}] 🚀 LONG: Comprando {top_ticker}.")
-            
-            # NOTIFICACIÓN DE COMPRA
             st.toast(f"🟢 COMPRA EJECUTADA: {top_ticker.split('/')[0]} a ${buy_price:,.2f}", icon="✅")
 
     # VENTA EN CORTO (SHORT)
@@ -119,8 +125,6 @@ if prices and data_status in ["LIVE DATA", "PARTIAL DATA"] and signals:
         btc_price = prices.get("BTC/USDT")
         st.session_state.orders.insert(0, {"Hora": timestamp, "Activo": "BTC", "Acción": "SHORT", "Precio": btc_price, "Razón": "Predicción ML a la baja"})
         st.session_state.bot_logs.insert(0, f"[{timestamp}] 📉 SHORT: Predicción ML indica caída en BTC.")
-        
-        # NOTIFICACIÓN DE SHORT
         st.toast(f"🔴 SHORT EJECUTADO: BTC a ${btc_price:,.2f}", icon="⚠️")
 
 st.session_state.bot_logs = st.session_state.bot_logs[:10]
@@ -156,8 +160,7 @@ if vista == "Terminal de Trading":
     col_left, col_right = st.columns([2.8, 1])
     
     with col_left:
-        activos_lista = ["BTC/USDT", "ETH/USDT", "SOL/USDT", "XRP/USDT", "ADA/USDT"]
-        selected_asset = st.selectbox("Seleccionar Activo para Gráfico", activos_lista, index=0)
+        selected_asset = st.selectbox("Seleccionar Activo para Gráfico (25 disponibles)", tickers, index=0)
         
         titulo_grafico = f"### {selected_asset} - Velas Japonesas"
         if selected_asset == "BTC/USDT":
@@ -210,6 +213,12 @@ if vista == "Terminal de Trading":
         st.metric("EFECTIVO", f"${st.session_state.cash:,.2f}", "Disponible")
         st.metric("P&L NO REALIZADO", f"${pnl_unrealized:,.2f}", "En el mercado")
         
+        st.markdown("### TOP 3 ACTIVOS")
+        if signals:
+            top_3 = sorted(signals.items(), key=lambda x: x[1], reverse=True)[:3]
+            for i, (sym, score) in enumerate(top_3):
+                st.markdown(f"**{i+1}. {sym.split('/')[0]}** - Score: `{score:.2f}`")
+        
         st.markdown("### MÉTRICAS IA")
         if ml_results.get("status") == "ok":
             st.metric("R2 SCORE (ML)", f"{ml_results['r2']:.2f}", "Calidad del modelo")
@@ -251,12 +260,11 @@ if vista == "Terminal de Trading":
 elif vista == "Análisis de Mercado":
     st.title("Análisis de Mercado")
     try:
-        symbols = ["BTC/USDT", "ETH/USDT", "SOL/USDT", "XRP/USDT", "ADA/USDT", "DOGE/USDT", "DOT/USDT", "LINK/USDT", "TON/USDT", "POL/USDT", "AVAX/USDT", "SUI/USDT"]
-        tickers = exchange.fetch_tickers(symbols)
+        tickers_heatmap = exchange.fetch_tickers(tickers)
         data = []
-        for s in symbols:
-            if s in tickers and tickers[s]['percentage'] is not None:
-                data.append({"symbol": s.split('/')[0], "change": tickers[s]['percentage']})
+        for s in tickers:
+            if s in tickers_heatmap and tickers_heatmap[s]['percentage'] is not None:
+                data.append({"symbol": s.split('/')[0], "change": tickers_heatmap[s]['percentage']})
         
         df_market = pd.DataFrame(data)
         fig_heat = go.Figure(go.Treemap(
